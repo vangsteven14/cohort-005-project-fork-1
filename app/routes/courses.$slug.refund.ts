@@ -6,21 +6,23 @@ import { db } from "~/db";
 import {
   courses,
   coupons,
-  lessons,
-  modules,
   purchases,
   refunds,
   users,
-  videoWatchEvents,
   RefundStatus,
 } from "~/db/schema";
-import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import { and, eq, isNotNull, sql } from "drizzle-orm";
 import { parseFormData, parseParams } from "~/lib/validation";
-import { getDiscountForCountry } from "~/lib/ppp";
-import { formatPrice } from "~/lib/utils";
+import { buildRefundRequestedEmail, logEmail } from "~/lib/refunds";
+import {
+  getCourseUsage,
+  hasBeenRefundedForCourse,
+  purchaseHasRefundRequest,
+} from "~/lib/refunds.server";
 
 const REFUND_WINDOW_DAYS = 14;
 const MAX_WATCHED_HOURS = 2;
+const MAX_COMPLETED_FRACTION = 0.5;
 
 const refundParamsSchema = z.object({
   slug: z.string().min(1),
@@ -47,30 +49,6 @@ function getLatestPurchase(userId: number, courseId: number) {
     .get();
 }
 
-function getLessonIdsForCourse(courseId: number): number[] {
-  const rows = db
-    .select({ id: lessons.id })
-    .from(lessons)
-    .innerJoin(modules, eq(lessons.moduleId, modules.id))
-    .where(eq(modules.courseId, courseId))
-    .all();
-
-  return rows.map((row) => row.id);
-}
-
-function getOpenRefund(purchaseId: number) {
-  return db
-    .select()
-    .from(refunds)
-    .where(
-      and(
-        eq(refunds.purchaseId, purchaseId),
-        eq(refunds.status, RefundStatus.Requested)
-      )
-    )
-    .get();
-}
-
 // The fourteen-day window is counted in whole days, not hours — someone who
 // buys at 23:00 should still get the whole of their fourteenth day.
 function calendarDay(when: Date): string {
@@ -83,32 +61,6 @@ function lastDayOfWindow(purchasedAtIso: string): string {
   const deadline = new Date(purchasedAtIso);
   deadline.setDate(deadline.getDate() + REFUND_WINDOW_DAYS);
   return calendarDay(deadline);
-}
-
-/**
- * The confirmation the learner gets in their inbox. There is no mail
- * transport wired up yet, so the built message goes to the server log.
- */
-function buildReversalEmail(input: {
-  learnerName: string;
-  learnerEmail: string;
-  courseTitle: string;
-  amount: number;
-}) {
-  return {
-    to: input.learnerEmail,
-    subject: `Reversal requested — ${input.courseTitle}`,
-    body: [
-      `Hi ${input.learnerName},`,
-      "",
-      `We have your Reversal request for "${input.courseTitle}".`,
-      `The Reversal is for ${formatPrice(input.amount)}, the amount you paid.`,
-      "",
-      "Our team reviews every Reversal by hand. You do not need to do anything else — we will email you again when it is done.",
-      "",
-      "— The Cadence team",
-    ].join("\n"),
-  };
 }
 
 export async function action({ params, request }: Route.ActionArgs) {
@@ -141,9 +93,17 @@ export async function action({ params, request }: Route.ActionArgs) {
     throw data("You have not bought this course.", { status: 403 });
   }
 
-  if (getOpenRefund(purchase.id)) {
-    throw data("You already have a request open on this purchase.", {
+  // One Refund Request per Purchase, ever: a declined or withdrawn one is final.
+  if (purchaseHasRefundRequest(purchase.id)) {
+    throw data("This purchase already has a Refund Request.", {
       status: 409,
+    });
+  }
+
+  // One Refund per learner per course, ever.
+  if (hasBeenRefundedForCourse(currentUserId, course.id)) {
+    throw data("You have already been refunded for this course.", {
+      status: 403,
     });
   }
 
@@ -170,40 +130,22 @@ export async function action({ params, request }: Route.ActionArgs) {
     });
   }
 
-  const courseLessonIds = getLessonIdsForCourse(course.id);
+  const usage = getCourseUsage(currentUserId, course.id);
 
-  let watchedSeconds = 0;
-  if (courseLessonIds.length > 0) {
-    const furthestPerLesson = db
-      .select({
-        furthest: sql<number>`max(${videoWatchEvents.positionSeconds})`,
-      })
-      .from(videoWatchEvents)
-      .where(
-        and(
-          eq(videoWatchEvents.userId, currentUserId),
-          inArray(videoWatchEvents.lessonId, courseLessonIds)
-        )
-      )
-      .groupBy(videoWatchEvents.lessonId)
-      .all();
-
-    watchedSeconds = furthestPerLesson.reduce(
-      (total, row) => total + row.furthest,
-      0
-    );
-  }
-
-  if (watchedSeconds >= MAX_WATCHED_HOURS * 60 * 60) {
+  if (usage.watchedSeconds >= MAX_WATCHED_HOURS * 60 * 60) {
     throw data("You have watched too much of this course to cancel it.", {
       status: 403,
     });
   }
 
-  // A purchase made at a purchasing-power price is given back at that price,
-  // not at the list price of the course.
-  const pppDiscount = getDiscountForCountry(purchase.country);
-  const refundableAmount = pppDiscount > 0 ? purchase.amountPaid : course.price;
+  if (
+    usage.lessonCount > 0 &&
+    usage.lessonsCompleted / usage.lessonCount >= MAX_COMPLETED_FRACTION
+  ) {
+    throw data("You have completed too much of this course to cancel it.", {
+      status: 403,
+    });
+  }
 
   const formData = await request.formData();
   const parsed = parseFormData(formData, refundActionSchema);
@@ -218,19 +160,19 @@ export async function action({ params, request }: Route.ActionArgs) {
       purchaseId: purchase.id,
       status: RefundStatus.Requested,
       reason: parsed.data.reason,
+      watchedSecondsAtRequest: usage.watchedSeconds,
+      lessonsCompletedAtRequest: usage.lessonsCompleted,
     })
     .returning()
     .get();
 
-  const email = buildReversalEmail({
-    learnerName: learner.name,
-    learnerEmail: learner.email,
-    courseTitle: course.title,
-    amount: refundableAmount,
-  });
-
-  console.log(
-    `[email] to=${email.to} subject=${email.subject}\n${email.body}`
+  logEmail(
+    buildRefundRequestedEmail({
+      learnerName: learner.name,
+      learnerEmail: learner.email,
+      courseTitle: course.title,
+      amount: purchase.amountPaid,
+    })
   );
 
   return redirect("/settings");

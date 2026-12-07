@@ -16,7 +16,6 @@ import {
   courseRatings,
   purchases,
   coupons,
-  refunds,
   videoWatchEvents,
   LessonProgressStatus,
   RefundStatus,
@@ -52,10 +51,14 @@ import { resolveCountry } from "~/lib/country.server";
 import {
   calculatePppPrice,
   getCountryTierInfo,
-  getDiscountForCountry,
 } from "~/lib/ppp";
 import { parseFormData } from "~/lib/validation";
-import { MAX_RATING, MIN_RATING } from "~/lib/ratings";
+import { MAX_RATING, MIN_RATING, ratingCountsCondition } from "~/lib/ratings";
+import {
+  getLatestRefundOutcome,
+  hasBeenRefundedForCourse,
+  purchaseHasRefundRequest,
+} from "~/lib/refunds.server";
 import { StarRating, StarRatingInput } from "~/components/star-rating";
 
 function getCourseBySlug(slug: string) {
@@ -319,7 +322,9 @@ function getCourseRatingSummary(courseId: number): CourseRatingSummary {
       count: sql<number>`count(*)`,
     })
     .from(courseRatings)
-    .where(eq(courseRatings.courseId, courseId))
+    .where(
+      and(eq(courseRatings.courseId, courseId), ratingCountsCondition())
+    )
     .get();
 
   if (!result || result.count === 0 || result.average === null) {
@@ -377,19 +382,6 @@ function getPurchaseForCourse(userId: number, courseId: number) {
     .from(purchases)
     .where(and(eq(purchases.userId, userId), eq(purchases.courseId, courseId)))
     .orderBy(sql`${purchases.createdAt} desc`)
-    .get();
-}
-
-function getRequestedRefund(purchaseId: number) {
-  return db
-    .select({ id: refunds.id })
-    .from(refunds)
-    .where(
-      and(
-        eq(refunds.purchaseId, purchaseId),
-        eq(refunds.status, RefundStatus.Requested)
-      )
-    )
     .get();
 }
 
@@ -451,7 +443,9 @@ function getCancellationOffer(
   const purchase = getPurchaseForCourse(userId, course.id);
 
   if (!purchase) return null;
-  if (getRequestedRefund(purchase.id)) return null;
+  // One Refund Request per Purchase, ever, and one Refund per course, ever.
+  if (purchaseHasRefundRequest(purchase.id)) return null;
+  if (hasBeenRefundedForCourse(userId, course.id)) return null;
 
   const purchasedDay = asDayString(new Date(purchase.createdAt));
   const windowEnd = new Date(purchase.createdAt);
@@ -486,12 +480,8 @@ function getCancellationOffer(
 
   if (claimedSeat) return null;
 
-  // A purchasing-power price is given back at the price that was paid, not at
-  // the list price of the course.
-  const pppDiscount = getDiscountForCountry(purchase.country);
-  const amount = pppDiscount > 0 ? purchase.amountPaid : course.price;
-
-  return { amount, lastDayInWindow };
+  // A Refund is always the amount the learner paid.
+  return { amount: purchase.amountPaid, lastDayInWindow };
 }
 
 const ratingSchema = z.object({
@@ -527,9 +517,11 @@ export async function loader({ params, request }: Route.LoaderArgs) {
   let lessonProgressMap: Record<number, string> = {};
   let nextLessonId: number | null = null;
   let cancellation: { amount: number; lastDayInWindow: string } | null = null;
+  let refundOutcome: ReturnType<typeof getLatestRefundOutcome> = null;
 
   if (currentUserId) {
     enrolled = isUserEnrolled(currentUserId, course.id);
+    refundOutcome = getLatestRefundOutcome(currentUserId, course.id);
 
     if (enrolled) {
       cancellation = getCancellationOffer(currentUserId, {
@@ -580,6 +572,7 @@ export async function loader({ params, request }: Route.LoaderArgs) {
     ratingSummary,
     userRating,
     cancellation,
+    refundOutcome,
   };
 }
 
@@ -681,6 +674,7 @@ export default function CourseDetail({ loaderData }: Route.ComponentProps) {
     ratingSummary,
     userRating,
     cancellation,
+    refundOutcome,
   } = loaderData;
   const isInstructor = currentUserId === course.instructorId;
   const [searchParams, setSearchParams] = useSearchParams();
@@ -915,6 +909,9 @@ export default function CourseDetail({ loaderData }: Route.ComponentProps) {
                       Buy More Seats
                     </Button>
                   </Link>
+                  {refundOutcome?.status === RefundStatus.Declined && (
+                    <RefundOutcomeNotice outcome={refundOutcome} />
+                  )}
                   <RateCourse userRating={userRating} />
                   {cancellation && (
                     <CancelPurchase
@@ -924,7 +921,12 @@ export default function CourseDetail({ loaderData }: Route.ComponentProps) {
                   )}
                 </>
               ) : (
-                enrollButton
+                <>
+                  {refundOutcome?.status === RefundStatus.Approved && (
+                    <RefundOutcomeNotice outcome={refundOutcome} />
+                  )}
+                  {enrollButton}
+                </>
               )}
               <div className="space-y-2 pt-2 text-sm text-muted-foreground">
                 <div className="flex items-center gap-2">
@@ -955,6 +957,46 @@ export default function CourseDetail({ loaderData }: Route.ComponentProps) {
           </Card>
         </div>
       </div>
+    </div>
+  );
+}
+
+function RefundOutcomeNotice({
+  outcome,
+}: {
+  outcome: NonNullable<ReturnType<typeof getLatestRefundOutcome>>;
+}) {
+  const resolvedOn = outcome.resolvedAt
+    ? new Date(outcome.resolvedAt).toLocaleDateString(undefined, {
+        day: "numeric",
+        month: "short",
+        year: "numeric",
+      })
+    : null;
+
+  if (outcome.status === RefundStatus.Approved) {
+    return (
+      <div className="rounded-md border bg-muted/50 p-3 text-sm">
+        <p className="font-medium">
+          Refunded {formatPrice(outcome.amountRefunded)}
+          {resolvedOn && ` on ${resolvedOn}`}
+        </p>
+        <p className="mt-1 text-muted-foreground">
+          Your progress is saved. If you buy the course again you will pick up
+          where you left off, but that purchase cannot be refunded.
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="rounded-md border bg-muted/50 p-3 text-sm">
+      <p className="font-medium">Refund declined</p>
+      {outcome.declineReason && (
+        <p className="mt-1 whitespace-pre-line text-muted-foreground">
+          {outcome.declineReason}
+        </p>
+      )}
     </div>
   );
 }

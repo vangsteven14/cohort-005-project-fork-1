@@ -35,6 +35,7 @@ export enum RefundStatus {
   Requested = "requested",
   Approved = "approved",
   Declined = "declined",
+  Withdrawn = "withdrawn",
 }
 
 export enum TeamMemberRole {
@@ -242,6 +243,12 @@ export const refunds = sqliteTable(
       .default(RefundStatus.Requested),
     // The learner's own words, in the box on the course page.
     reason: text("reason").notNull(),
+    // How much of the course the learner had used when they raised the
+    // request. Null on requests raised before these were recorded.
+    watchedSecondsAtRequest: integer("watched_seconds_at_request"),
+    lessonsCompletedAtRequest: integer("lessons_completed_at_request"),
+    // The admin's words to the learner. Required when declining.
+    declineReason: text("decline_reason"),
     // Null until someone approves — a declined request refunds nothing.
     amountRefunded: integer("amount_refunded"),
     requestedAt: text("requested_at")

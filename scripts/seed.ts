@@ -12,6 +12,7 @@ import {
   LessonProgressStatus,
   QuestionType,
   TeamMemberRole,
+  RefundStatus,
 } from "../app/db/schema";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -2266,13 +2267,31 @@ This course is still in draft while the cluster examples are rewritten against t
     })
     .run();
 
-  db.insert(schema.purchases)
+  const sophiasPurchase = db
+    .insert(schema.purchases)
     .values({
       userId: students[4].id, // Sophia — bought course 1 individually
       courseId: course1.id,
       amountPaid: 7900,
       country: "US",
       createdAt: daysAgo(15),
+    })
+    .returning()
+    .get();
+
+  // Sophia asked for her money back on day five, before finishing a lesson.
+  // The request is still open, so it waits on the admin refunds screen, where
+  // the usage saved when she asked (nothing completed) sits beside her one
+  // completed lesson now.
+  db.insert(schema.refunds)
+    .values({
+      purchaseId: sophiasPurchase.id,
+      status: RefundStatus.Requested,
+      reason:
+        "The course moves faster than I expected and I don't have the background for it yet. I'd like to come back to it later.",
+      watchedSecondsAtRequest: 0,
+      lessonsCompletedAtRequest: 0,
+      requestedAt: daysAgo(10),
     })
     .run();
 
@@ -2825,6 +2844,9 @@ This course is still in draft while the cluster examples are rewritten against t
   );
   console.log(
     `  Teams: ${countRows(schema.teams)}, coupons: ${countRows(schema.coupons)} (${countRows(schema.coupons, isNotNull(schema.coupons.redeemedByUserId))} redeemed)`
+  );
+  console.log(
+    `  Refund Requests: ${countRows(schema.refunds)} (${countRows(schema.refunds, eq(schema.refunds.status, RefundStatus.Requested))} open)`
   );
 }
 
